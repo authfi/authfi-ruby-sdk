@@ -18,7 +18,7 @@ concurrency:
 jobs:
   # Built and tested without the publishing permission, so nothing the build runs can obtain a RubyGems credential.
   build:
-    runs-on: ${{ vars.SDK_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.SDK_RUNNER || 'authfi-ci-base' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,7 +54,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ${{ vars.SDK_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.SDK_RUNNER || 'authfi-ci-base' }}
     environment:
       name: rubygems
       url: https://rubygems.org/gems/authfi
