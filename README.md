@@ -65,7 +65,7 @@ claims = AUTH.verify_token(token)
 - The header `typ` is `at+jwt`. An ID token is refused.
 - `iss` equals the issuer exactly.
 - `aud` contains one of the configured audiences. With no `audience:` configured, every
-  token is refused. The issuer itself, and anything under it such as `<issuer>/mcp`, is
+  token is refused. The issuer itself, and anything under it such as `<issuer>/gateway/mcp`, is
   refused as an audience.
 - `exp` is present and in the future, with `leeway:` seconds of clock skew (default 60).
 - `sub` is present.
