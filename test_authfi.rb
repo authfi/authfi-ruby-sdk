@@ -550,8 +550,8 @@ class TestClaims < Minitest::Test
   end
 
   def test_audience_that_is_authfis_own_is_a_configuration_error
-    [ISSUER, "#{ISSUER}/mcp", "#{ISSUER}/anything", 'https://ACME.authfi.io/mcp', 'https://acme.authfi.io:443/mcp',
-     'HTTPS://acme.authfi.io', 'https://acme.authfi.io./mcp'].each do |a|
+    [ISSUER, "#{ISSUER}/mcp", "#{ISSUER}/gateway/mcp", "#{ISSUER}/gateway/llm", "#{ISSUER}/gateway/a2a", "#{ISSUER}/gateway/otlp", "#{ISSUER}/anything", 'https://ACME.authfi.io/gateway/mcp', 'https://acme.authfi.io:443/gateway/mcp',
+     'HTTPS://acme.authfi.io', 'https://acme.authfi.io./gateway/mcp'].each do |a|
       assert_raises(ArgumentError, a) { client(audience: a) }
     end
   end
