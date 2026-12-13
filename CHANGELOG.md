@@ -3,6 +3,13 @@
 All notable changes to this gem. It follows [Semantic Versioning](https://semver.org): before 1.0 a minor
 version may break, but only with an entry here.
 
+## Unreleased
+
+### Added
+
+- Verification of ES256 access tokens (ECDSA over P-256, raw 64-byte `r || s` signatures), beside RS256 and EdDSA.
+  The published key's type decides the algorithm, and the token header must name the same one.
+
 ## 0.2.0
 
 The first version published to RubyGems. Earlier versions were installed from git.

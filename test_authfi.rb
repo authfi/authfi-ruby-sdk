@@ -25,6 +25,9 @@ module Keys
   SMALL_RSA = OpenSSL::PKey::RSA.generate(1024)
   ED_KEY = OpenSSL::PKey.generate_key('ED25519')
   ATTACKER_ED = OpenSSL::PKey.generate_key('ED25519')
+  EC_KEY = OpenSSL::PKey::EC.generate('prime256v1')
+  ATTACKER_EC = OpenSSL::PKey::EC.generate('prime256v1')
+  P384_KEY = OpenSSL::PKey::EC.generate('secp384r1')
 
   def self.b64(bin)
     Base64.urlsafe_encode64(bin, padding: false)
@@ -45,8 +48,30 @@ module Keys
       'x' => b64(raw_public(key)) }.merge(extra)
   end
 
+  # The uncompressed point is 0x04 || x || y.
+  def self.ec_jwk(key, kid, extra = {})
+    pt = key.public_key.to_octet_string(:uncompressed)
+    { 'kty' => 'EC', 'crv' => 'P-256', 'kid' => kid, 'use' => 'sig', 'alg' => 'ES256',
+      'x' => b64(pt[1, 32]), 'y' => b64(pt[33, 32]) }.merge(extra)
+  end
+
   def self.jwks(extra_keys = [])
-    { 'keys' => [rsa_jwk(RSA_KEY, 'rs-1'), ed_jwk(ED_KEY, 'ed-1')] + extra_keys }
+    { 'keys' => [rsa_jwk(RSA_KEY, 'rs-1'), ed_jwk(ED_KEY, 'ed-1'), ec_jwk(EC_KEY, 'ec-1')] + extra_keys }
+  end
+
+  # OpenSSL signs ECDSA as DER; a JWS carries the raw r || s, 32 bytes each.
+  def self.raw_ecdsa(der)
+    seq = OpenSSL::ASN1.decode(der).value
+    seq.map { |i| i.value.to_s(2).rjust(32, "\x00".b) }.join
+  end
+
+  def self.es256(claims, key: EC_KEY, kid: 'ec-1', typ: 'at+jwt', alg: 'ES256', der: false)
+    header = { 'alg' => alg, 'kid' => kid }
+    header['typ'] = typ unless typ.nil?
+    h = b64(header.to_json)
+    p = b64(claims.to_json)
+    sig = key.sign(OpenSSL::Digest.new('SHA256'), "#{h}.#{p}")
+    "#{h}.#{p}.#{b64(der ? sig : raw_ecdsa(sig))}"
   end
 
   def self.rs256(claims, key: RSA_KEY, kid: 'rs-1', typ: 'at+jwt')
@@ -383,13 +408,94 @@ class TestAlgorithms < Minitest::Test
     assert_raises(AuthFI::Error) { verify_with(platform, "#{h}.#{Keys.b64(forged.to_json)}.#{s}") }
   end
 
-  def test_rejects_none_and_hmac_and_es256
-    %w[none HS256 ES256 PS256].each do |alg|
+  def test_rejects_none_and_hmac_and_unlisted_algorithms
+    %w[none HS256 ES384 PS256 RS384].each do |alg|
       h = Keys.b64({ alg: alg, typ: 'at+jwt', kid: 'rs-1' }.to_json)
       p = Keys.b64(Keys.claims.to_json)
       err = assert_raises(AuthFI::Error, alg) { verify_with(platform, "#{h}.#{p}.#{Keys.b64('sig')}") }
       assert_equal 'Unsupported token algorithm', err.message, alg
     end
+  end
+
+  def test_accepts_es256_token
+    claims = verify_with(platform, Keys.es256(Keys.claims('sub' => 'agt_2', 'aud' => AUDIENCE)))
+    assert_equal 'agt_2', claims['sub']
+  end
+
+  def test_es256_signed_by_another_key_is_refused
+    assert_raises(AuthFI::Error) { verify_with(platform, Keys.es256(Keys.claims, key: Keys::ATTACKER_EC)) }
+  end
+
+  def test_es256_der_signature_is_refused
+    assert_raises(AuthFI::Error) { verify_with(platform, Keys.es256(Keys.claims, der: true)) }
+  end
+
+  def test_es256_signature_that_is_not_64_bytes_is_refused
+    h, p, s = Keys.es256(Keys.claims).split('.')
+    raw = Base64.urlsafe_decode64(s)
+    [raw + "\x00".b, raw[0, 63]].each do |bad|
+      assert_raises(AuthFI::Error) { verify_with(platform, "#{h}.#{p}.#{Keys.b64(bad)}") }
+    end
+  end
+
+  def test_es256_header_on_an_rsa_or_ed25519_key_is_refused
+    %w[rs-1 ed-1].each do |kid|
+      assert_raises(AuthFI::Error, kid) { verify_with(platform, Keys.es256(Keys.claims, kid: kid)) }
+    end
+  end
+
+  def test_rs256_or_eddsa_header_on_an_ec_key_is_refused
+    assert_raises(AuthFI::Error) { verify_with(platform, Keys.rs256(Keys.claims, kid: 'ec-1')) }
+    assert_raises(AuthFI::Error) { verify_with(platform, Keys.eddsa(Keys.claims, kid: 'ec-1')) }
+  end
+
+  def test_ec_key_whose_declared_alg_disagrees_is_refused
+    jwks = { 'keys' => [Keys.ec_jwk(Keys::EC_KEY, 'ec-1', 'alg' => 'ES384')] }
+    assert_raises(AuthFI::Error) { verify_with(platform(jwks: jwks), Keys.es256(Keys.claims)) }
+  end
+
+  def test_ec_key_without_alg_is_judged_by_its_type
+    jwk = Keys.ec_jwk(Keys::EC_KEY, 'ec-1').tap { |k| k.delete('alg') }
+    assert_equal 'usr_123', verify_with(platform(jwks: { 'keys' => [jwk] }), Keys.es256(Keys.claims))['sub']
+  end
+
+  def test_ec_key_that_is_not_p256_is_refused
+    pt = Keys::P384_KEY.public_key.to_octet_string(:uncompressed)
+    jwk = Keys.ec_jwk(Keys::EC_KEY, 'ec-1', 'crv' => 'P-384', 'x' => Keys.b64(pt[1, 48]), 'y' => Keys.b64(pt[49, 48]))
+    assert_raises(AuthFI::Error) { verify_with(platform(jwks: { 'keys' => [jwk] }), Keys.es256(Keys.claims)) }
+  end
+
+  def test_a_p256_point_labelled_with_another_curve_is_refused
+    jwk = Keys.ec_jwk(Keys::EC_KEY, 'ec-1', 'crv' => 'P-384')
+    assert_raises(AuthFI::Error) { verify_with(platform(jwks: { 'keys' => [jwk] }), Keys.es256(Keys.claims)) }
+  end
+
+  def test_a_coordinate_that_is_not_32_bytes_is_refused
+    key = nil
+    key = OpenSSL::PKey::EC.generate('prime256v1') until key && key.public_key.to_octet_string(:uncompressed)[1] == "\x00".b
+    jwk = Keys.ec_jwk(key, 'ec-1')
+    jwk['x'] = Keys.b64(Base64.urlsafe_decode64(jwk['x']).byteslice(1..))
+    assert_raises(AuthFI::Error) { verify_with(platform(jwks: { 'keys' => [jwk] }), Keys.es256(Keys.claims, key: key)) }
+  end
+
+  def test_ec_key_with_a_point_off_the_curve_is_refused
+    jwk = Keys.ec_jwk(Keys::EC_KEY, 'ec-1')
+    jwk['y'] = Keys.b64(Base64.urlsafe_decode64(jwk['y']).bytes.map { |b| b ^ 1 }.pack('C*'))
+    assert_raises(AuthFI::Error) { verify_with(platform(jwks: { 'keys' => [jwk] }), Keys.es256(Keys.claims)) }
+  end
+
+  def test_ec_key_that_carries_a_private_member_is_ignored
+    jwk = Keys.ec_jwk(Keys::EC_KEY, 'ec-1', 'd' => 'AQAB')
+    assert_raises(AuthFI::Error) { verify_with(platform(jwks: { 'keys' => [jwk] }), Keys.es256(Keys.claims)) }
+  end
+
+  def test_a_key_of_another_type_carrying_ec_parameters_is_refused
+    jwk = Keys.ec_jwk(Keys::EC_KEY, 'ec-1', 'kty' => 'OKP').tap { |k| k.delete('alg') }
+    assert_raises(AuthFI::Error) { verify_with(platform(jwks: { 'keys' => [jwk] }), Keys.es256(Keys.claims)) }
+  end
+
+  def test_es256_with_an_unknown_kid_is_refused
+    assert_raises(AuthFI::Error) { verify_with(platform, Keys.es256(Keys.claims, kid: 'nope')) }
   end
 
   def test_hmac_signed_with_the_public_key_as_secret_is_refused
@@ -956,5 +1062,30 @@ class TestReviewR1Bugs < Minitest::Test
   def test_a_non_numeric_nbf_or_iat_is_refused
     assert_raises(AuthFI::Error) { verify_with(platform, Keys.hand_rs256(Keys.claims('nbf' => '9999999999'), key: Keys::RSA_KEY)) }
     assert_raises(AuthFI::Error) { verify_with(platform, Keys.hand_rs256(Keys.claims('iat' => '9999999999'), key: Keys::RSA_KEY)) }
+  end
+end
+
+# The shared SDK conformance vector "agent, ES256": an EC P-256 key published
+# in a JWKS and a token signed with it, checked at the vector's fixed time.
+class TestSharedEs256Vector < Minitest::Test
+  VECTOR_ISSUER = 'https://vectors.authfi.io'.freeze
+  VECTOR_JWK = {
+    'kty' => 'EC', 'crv' => 'P-256', 'kid' => 'ec-v1', 'alg' => 'ES256', 'use' => 'sig',
+    'x' => 'gKfZRM5-FXvBFm0tucJFV-jiFCmHB5v2ZXZpUBjRqfI',
+    'y' => 'RNVSA6vlC8RZS4u8YikOb8AxBG7dVA8NbfUc8G_K6SM'
+  }.freeze
+  VECTOR_TOKEN = 'eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6ImVjLXYxIn0.' \
+    'eyJpc3MiOiJodHRwczovL3ZlY3RvcnMuYXV0aGZpLmlvIiwic3ViIjoiYWd0XzIiLCJhdWQiOlsiYXBpX29yZGVycyJdLCJleHAiOjE3OTI0OTg1MDAsImlhdCI6MTc5MjQ5NzYwMCwidGVuYW50X2lkIjoiNGU0NmUwYzQtZWMyNi00OGUxLWI1YmItMDRhMWVjM2ZmMzU4IiwiY2xpZW50X2lkIjoiYWd0XzIifQ.' \
+    'yvt5qNh8jSRDDn2QrO4pSn913qWh1zrfL1XA9N8Lv1iBed47xXemQ4kSC_nVvdhh7QamW98tcTQPl_GXwvM_rA'.freeze
+
+  def test_the_vector_token_verifies
+    jwks_uri = "#{VECTOR_ISSUER}/oauth/jwks"
+    web = FakeWeb.new("#{VECTOR_ISSUER}/.well-known/openid-configuration" => { 'issuer' => VECTOR_ISSUER, 'jwks_uri' => jwks_uri },
+                      jwks_uri => { 'keys' => [VECTOR_JWK] })
+    auth = AuthFI.new(tenant: 'acme', issuer: VECTOR_ISSUER, audience: 'api_orders')
+    claims = Time.stub(:now, Time.at(1_792_497_600)) do
+      auth.stub(:http_get, ->(url) { web.call(url) }) { auth.verify_token(VECTOR_TOKEN) }
+    end
+    assert_equal 'agt_2', claims['sub']
   end
 end
