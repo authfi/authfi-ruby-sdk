@@ -61,7 +61,8 @@ claims = AUTH.verify_token(token)
 
 - The signature verifies against the project's published keys. The keys are found by
   discovery: the SDK reads `<issuer>/.well-known/openid-configuration` and fetches the
-  `jwks_uri` it names. RS256 (people, machine clients) and EdDSA (AI agents) are accepted.
+  `jwks_uri` it names. RS256, ES256 and EdDSA are accepted: the algorithm is the one the published key
+  implies (RSA, EC P-256 or Ed25519), and the token header must name the same one.
 - The header `typ` is `at+jwt`. An ID token is refused.
 - `iss` equals the issuer exactly.
 - `aud` contains one of the configured audiences. With no `audience:` configured, every

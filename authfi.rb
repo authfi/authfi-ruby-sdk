@@ -38,9 +38,13 @@ class AuthFI
     end
   end
 
-  # The only signing algorithms a token may use. People and machine clients
-  # are signed RS256; AI agents are signed EdDSA (Ed25519).
-  ALLOWED_ALGS = %w[RS256 EdDSA].freeze
+  # The only signing algorithms a token may use: RS256 (RSA, 2048 bits or
+  # more), ES256 (ECDSA P-256) and EdDSA (Ed25519). The issuer's published key
+  # decides which one applies; the token header must agree with it.
+  ALLOWED_ALGS = %w[RS256 ES256 EdDSA].freeze
+
+  # An ES256 signature is the raw r || s, 32 bytes each (RFC 7518 3.4).
+  ES256_SIGNATURE_BYTES = 64
 
   # An access token's `typ` header (RFC 9068). An ID token carries `JWT`, so
   # it can never be presented as an access token.
@@ -115,7 +119,7 @@ class AuthFI
 
   # Verify an access token and return its claims (string keys).
   #
-  # Requires: a compact JWS of three parts; alg RS256 or EdDSA, matching the
+  # Requires: a compact JWS of three parts; alg RS256, ES256 or EdDSA, matching the
   # issuer's published key for the token's kid; typ at+jwt; a valid signature;
   # iss equal to the configured issuer; aud containing a configured audience;
   # exp present and not past; sub present. Any failure raises AuthFI::Error
@@ -274,11 +278,23 @@ class AuthFI
   def signature_valid?(alg, key, signing_input, signature)
     case alg
     when 'RS256' then key.verify(OpenSSL::Digest.new('SHA256'), signature, signing_input)
+    when 'ES256'
+      return false unless signature.bytesize == ES256_SIGNATURE_BYTES
+      key.verify(OpenSSL::Digest.new('SHA256'), es256_der(signature), signing_input)
     when 'EdDSA' then key.verify(nil, signature, signing_input)
     else false
     end
   rescue OpenSSL::PKey::PKeyError
     false
+  end
+
+  # The DER ECDSA-Sig-Value for a raw r || s signature.
+  def es256_der(raw)
+    half = ES256_SIGNATURE_BYTES / 2
+    OpenSSL::ASN1::Sequence([
+      OpenSSL::ASN1::Integer(OpenSSL::BN.new(raw.byteslice(0, half), 2)),
+      OpenSSL::ASN1::Integer(OpenSSL::BN.new(raw.byteslice(half, half), 2))
+    ]).to_der
   end
 
   def validate_claims(claims)
@@ -341,6 +357,20 @@ class AuthFI
       return nil if n.num_bits < 2048
       der = OpenSSL::ASN1::Sequence([OpenSSL::ASN1::Integer(n), OpenSSL::ASN1::Integer(e)]).to_der
       OpenSSL::PKey::RSA.new(der)
+    when 'ES256'
+      return nil unless jwk['kty'] == 'EC' && jwk['crv'] == 'P-256'
+      x = decode_b64url(jwk['x'].to_s)
+      y = decode_b64url(jwk['y'].to_s)
+      return nil unless x.bytesize == 32 && y.bytesize == 32
+      uncompressed = "\x04".b + x + y
+      group = OpenSSL::PKey::EC::Group.new('prime256v1')
+      return nil unless OpenSSL::PKey::EC::Point.new(group, OpenSSL::BN.new(uncompressed, 2)).on_curve?
+      OpenSSL::PKey::EC.new(
+        OpenSSL::ASN1::Sequence([
+          OpenSSL::ASN1::Sequence([OpenSSL::ASN1::ObjectId('id-ecPublicKey'), OpenSSL::ASN1::ObjectId('prime256v1')]),
+          OpenSSL::ASN1::BitString(uncompressed)
+        ]).to_der
+      )
     when 'EdDSA'
       return nil unless jwk['kty'] == 'OKP' && jwk['crv'] == 'Ed25519'
       raw = decode_b64url(jwk['x'].to_s)
