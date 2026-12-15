@@ -41,6 +41,7 @@ jobs:
       - run: gem install --no-document jwt
       - run: gem install --no-document minitest -v '~> 5.0'
       - run: ruby test_authfi.rb
+      - run: ruby test_pq.rb
       - run: gem build authfi.gemspec
       - name: The gem installs and loads in a clean environment
         run: |

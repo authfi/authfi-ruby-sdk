@@ -71,6 +71,20 @@ claims = AUTH.verify_token(token)
 - `exp` is present and in the future, with `leeway:` seconds of clock skew (default 60).
 - `sub` is present.
 
+Algorithms this SDK verifies: RS256, ES256, EdDSA, ML-DSA-44 and the composite ML-DSA-44-Ed25519. `algorithms:` names
+the ones your API's tokens use (default RS256, ES256 and EdDSA); the token never chooses:
+
+```ruby
+AUTH = AuthFI.new(tenant: 'acme', audience: 'app_xxxxxxxx', algorithms: %w[ML-DSA-44-Ed25519 RS256])
+```
+
+Once you name a post-quantum algorithm only the ones you name pass, so name RS256 too while classical tokens still
+arrive. ML-DSA-44 and the composite keys are read by `kid` from the post-quantum key set
+(`authfi_pq_jwks_uri` in discovery, else `<issuer>/.well-known/jwks-pq.json`), never from the classical one; a
+composite token passes only when both its ML-DSA-44 and Ed25519 halves verify, and one whose key set cannot be read
+is refused (`AuthFI::Error#code` is `keyset_unavailable`; `alg_not_allowed` for an algorithm you did not name). They
+need Ruby linked to OpenSSL 3.5 or later (`openssl version`); on an older OpenSSL naming one raises `ArgumentError`.
+
 A custom domain is set with `issuer:`. Without it the issuer is `https://<tenant>.authfi.io`.
 The keys are cached for `jwks_ttl` seconds (default 300). A token naming an unknown key
 refetches them at most once every 30 seconds.

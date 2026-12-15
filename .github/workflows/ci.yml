@@ -20,8 +20,26 @@ jobs:
       - run: gem install --no-document jwt
       - run: gem install --no-document minitest -v '~> 5.0'
       - run: ruby test_authfi.rb
+      # Here OpenSSL is older than 3.5: the post-quantum vectors skip and the refusal tests run.
+      - run: ruby test_pq.rb
       - name: The gem builds, installs and loads
         run: |
           gem build authfi.gemspec
           gem install --local --no-document authfi-*.gem
           cd / && ruby -e "require 'authfi'; puts AuthFI::VERSION"
+
+  # ML-DSA needs OpenSSL 3.5 or later; Debian trixie ships it. AUTHFI_REQUIRE_PQ makes a skipped vector a failure.
+  pq:
+    runs-on: ${{ vars.SDK_RUNNER || 'ubuntu-latest' }}
+    container: ruby:3.4-trixie
+    env:
+      AUTHFI_REQUIRE_PQ: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: openssl version
+      - run: gem install --no-document jwt
+      - run: gem install --no-document minitest -v '~> 5.0'
+      - run: ruby test_authfi.rb
+      - run: ruby test_pq.rb
