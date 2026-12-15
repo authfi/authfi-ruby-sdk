@@ -7,6 +7,13 @@ version may break, but only with an entry here.
 
 ### Added
 
+- Verification of ML-DSA-44 (FIPS 204) and composite ML-DSA-44-Ed25519 access tokens, with `algorithms:` naming your
+  API's algorithms (RS256, ES256 and EdDSA by default). The token never chooses: once you name a post-quantum
+  algorithm only the ones you name pass. Post-quantum keys come by `kid` from the post-quantum key set only
+  (`authfi_pq_jwks_uri` in discovery, else `<issuer>/.well-known/jwks-pq.json`); a composite passes only when both
+  halves verify; a key set that cannot be read refuses the token (`AuthFI::Error#code` is `keyset_unavailable`).
+  Needs Ruby linked to OpenSSL 3.5 or later; naming a post-quantum algorithm without it raises `ArgumentError`.
+  RS256, ES256 and EdDSA verify exactly as before.
 - Verification of ES256 access tokens (ECDSA over P-256, raw 64-byte `r || s` signatures), beside RS256 and EdDSA.
   The published key's type decides the algorithm, and the token header must name the same one.
 

@@ -31,10 +31,13 @@ require 'uri'
 
 class AuthFI
   class Error < StandardError
-    attr_reader :status
-    def initialize(message, status: 401)
+    attr_reader :status, :code
+    # code: a stable name for the refusals a caller may act on (`alg_not_allowed`,
+    # `keyset_unavailable`, `pq_unsupported`); nil for the rest.
+    def initialize(message, status: 401, code: nil)
       super(message)
       @status = status
+      @code = code
     end
   end
 
@@ -42,6 +45,23 @@ class AuthFI
   # more), ES256 (ECDSA P-256) and EdDSA (Ed25519). The issuer's published key
   # decides which one applies; the token header must agree with it.
   ALLOWED_ALGS = %w[RS256 ES256 EdDSA].freeze
+
+  # The post-quantum algorithms: pure ML-DSA-44 (FIPS 204, RFC 9964) and the composite ML-DSA-44 plus
+  # Ed25519 (draft-ietf-jose-pq-composite-sigs-07, RFC 10073 construction). Their keys come only from the
+  # post-quantum JWKS and they need OpenSSL 3.5 or later.
+  MLDSA44 = 'ML-DSA-44'.freeze
+  COMPOSITE = 'ML-DSA-44-Ed25519'.freeze
+  PQ_ALGS = [MLDSA44, COMPOSITE].freeze
+  KNOWN_ALGS = (ALLOWED_ALGS + PQ_ALGS).freeze
+  PQ_JWKS_PATH = '/.well-known/jwks-pq.json'.freeze
+  MLDSA44_PUBLIC_BYTES = 1312
+  MLDSA44_SIGNATURE_BYTES = 2420
+  ED25519_PUBLIC_BYTES = 32
+  ED25519_SIGNATURE_BYTES = 64
+  COMPOSITE_PREFIX = 'CompositeAlgorithmSignatures2025'.b.freeze
+  COMPOSITE_LABEL = 'COMPSIG-MLDSA44-Ed25519-SHA512'.b.freeze
+  # DER prefix of an ML-DSA-44 SubjectPublicKeyInfo (OID 2.16.840.1.101.3.4.3.17); the 1312 key bytes follow.
+  MLDSA44_SPKI_PREFIX = ['30820532300b06096086480165030403110382052100'].pack('H*').freeze
 
   # An ES256 signature is the raw r || s, 32 bytes each (RFC 7518 3.4).
   ES256_SIGNATURE_BYTES = 64
@@ -59,7 +79,7 @@ class AuthFI
   # An unknown `kid` triggers at most one JWKS refetch per this many seconds,
   # so a stream of invented kids cannot turn every request into a fetch.
   JWKS_MIN_REFETCH_SECONDS = 30
-  PRIVATE_JWK_MEMBERS = %w[d p q dp dq qi k].freeze
+  PRIVATE_JWK_MEMBERS = %w[d p q dp dq qi k priv].freeze
   # DER prefix of an Ed25519 SubjectPublicKeyInfo; the 32 key bytes follow.
   ED25519_SPKI_PREFIX = ["302a300506032b6570032100"].pack('H*').freeze
 
@@ -71,11 +91,15 @@ class AuthFI
   #           with none configured every token is refused.
   # api_key:  only needed for sync!.
   # jwks_ttl: how long (seconds) to trust cached discovery/JWKS before refetching.
+  # algorithms: the signature algorithms your API's tokens use, from RS256, ES256, EdDSA, ML-DSA-44 and
+  #           ML-DSA-44-Ed25519. Omit for the classical three. The token never chooses: once a post-quantum
+  #           algorithm is named only the ones named pass, so name RS256 too while classical tokens arrive.
+  #           A post-quantum name needs OpenSSL 3.5 or later (ArgumentError otherwise).
   # leeway:   clock-skew tolerance (seconds) for exp/nbf/iat.
   # fetch_timeout: total seconds one discovery or JWKS fetch may take, headers and body included.
   def initialize(tenant:, api_key: nil, api_url: 'https://api.authfi.io',
                  application_id: nil, jwks_ttl: 300, issuer: nil, audience: nil,
-                 leeway: 60, fetch_timeout: 30)
+                 leeway: 60, fetch_timeout: 30, algorithms: nil)
     @tenant = tenant
     key = api_key
     # Held in a lambda: YAML.dump and as_json then cannot read it from an instance variable.
@@ -87,12 +111,16 @@ class AuthFI
     @fetch_timeout = fetch_timeout
     @issuer = validate_issuer(issuer || "https://#{tenant}.authfi.io")
     @audiences = validate_audiences(audience)
+    @algorithms = validate_algorithms(algorithms)
     @registered_permissions = {}
 
     @jwks = nil
     @jwks_fetched_at = 0
     @jwks_uri = nil
+    @pq_jwks_uri = nil
     @jwks_uri_fetched_at = 0
+    @pq_jwks = nil
+    @pq_jwks_fetched_at = 0
     @mutex = Mutex.new
   end
 
@@ -119,7 +147,8 @@ class AuthFI
 
   # Verify an access token and return its claims (string keys).
   #
-  # Requires: a compact JWS of three parts; alg RS256, ES256 or EdDSA, matching the
+  # Requires: a compact JWS of three parts; alg one of the algorithms configured (RS256, ES256 or EdDSA by
+  # default; ML-DSA-44 and ML-DSA-44-Ed25519 when named), matching the
   # issuer's published key for the token's kid; typ at+jwt; a valid signature;
   # iss equal to the configured issuer; aud containing a configured audience;
   # exp present and not past; sub present. Any failure raises AuthFI::Error
@@ -135,7 +164,10 @@ class AuthFI
     signature = decode_b64url(parts[2])
 
     alg = header['alg']
-    raise Error.new('Unsupported token algorithm') unless ALLOWED_ALGS.include?(alg)
+    raise Error.new('Unsupported token algorithm') unless KNOWN_ALGS.include?(alg)
+    unless @algorithms.include?(alg)
+      raise Error.new('Token algorithm not allowed', code: 'alg_not_allowed')
+    end
     unless header['typ'].is_a?(String) && ACCESS_TOKEN_TYPES.include?(header['typ'].downcase)
       raise Error.new('Token is not an access token')
     end
@@ -230,6 +262,27 @@ class AuthFI
     raise ArgumentError, 'issuer is not a valid URL'
   end
 
+  def validate_algorithms(value)
+    return ALLOWED_ALGS if value.nil?
+    raise ArgumentError, "algorithms is a list of names, for example ['#{COMPOSITE}']" unless value.is_a?(Array)
+    names = value.map(&:to_s).uniq
+    raise ArgumentError, 'algorithms is empty: omit it for the default, or name the algorithms of your API' if names.empty?
+    unknown = names - KNOWN_ALGS
+    raise ArgumentError, "algorithms names #{unknown.inspect}, which this SDK does not verify (#{KNOWN_ALGS.join(', ')})" unless unknown.empty?
+    if (names & PQ_ALGS).any? && !pq_supported?
+      raise ArgumentError, 'algorithms names a post-quantum algorithm, which needs Ruby linked to OpenSSL 3.5 or later'
+    end
+    names.freeze
+  end
+
+  # Whether this process's OpenSSL can verify ML-DSA-44, found by trying it.
+  def pq_supported?
+    OpenSSL::PKey.generate_key('ML-DSA-44')
+    true
+  rescue OpenSSL::OpenSSLError, ArgumentError, NotImplementedError
+    false
+  end
+
   # AuthFI's own audiences name the gateway, not your API. Accepting one would
   # let a token minted for the gateway be replayed at your API.
   def validate_audiences(value)
@@ -282,11 +335,39 @@ class AuthFI
       return false unless signature.bytesize == ES256_SIGNATURE_BYTES
       key.verify(OpenSSL::Digest.new('SHA256'), es256_der(signature), signing_input)
     when 'EdDSA' then key.verify(nil, signature, signing_input)
+    when MLDSA44 then mldsa44_valid?(key, signature, signing_input)
+    when COMPOSITE then composite_valid?(key, signature, signing_input)
     else false
     end
   rescue OpenSSL::PKey::PKeyError
     false
   end
+
+  # One ML-DSA-44 check. `context` is the FIPS 204 context string (empty for a JWS, RFC 9964).
+  def mldsa44_valid?(key, signature, message, context = ''.b)
+    return false unless signature.bytesize == MLDSA44_SIGNATURE_BYTES && context.bytesize <= 255
+    key.verify(nil, signature, message, { 'hexcontext-string' => context.unpack1('H*') })
+  rescue OpenSSL::PKey::PKeyError
+    false
+  end
+
+  # The composite verifies only when both halves do: the ML-DSA half under the label as its context and
+  # the Ed25519 half, both over M' (RFC 10073 section 4, empty application context).
+  def composite_valid?(key, signature, signing_input)
+    return false unless signature.bytesize == MLDSA44_SIGNATURE_BYTES + ED25519_SIGNATURE_BYTES
+    mp = COMPOSITE_PREFIX + COMPOSITE_LABEL + "\x00".b + OpenSSL::Digest.new('SHA512').digest(signing_input)
+    pq_ok = mldsa44_valid?(key.mldsa, signature.byteslice(0, MLDSA44_SIGNATURE_BYTES), mp, COMPOSITE_LABEL)
+    ed_ok = begin
+      key.ed25519.verify(nil, signature.byteslice(MLDSA44_SIGNATURE_BYTES, ED25519_SIGNATURE_BYTES), mp)
+    rescue OpenSSL::PKey::PKeyError
+      false
+    end
+    pq_ok && ed_ok
+  end
+
+  # The composite's two public keys.
+  CompositeKey = Struct.new(:mldsa, :ed25519)
+  private_constant :CompositeKey
 
   # The DER ECDSA-Sig-Value for a raw r || s signature.
   def es256_der(raw)
@@ -328,10 +409,44 @@ class AuthFI
 
   # The key published for `kid`, as an OpenSSL public key, for the token's alg.
   def signing_key(kid, alg)
+    return pq_signing_key(kid, alg) if PQ_ALGS.include?(alg)
     jwk = find_jwk(fetch_jwks, kid)
     jwk ||= find_jwk(fetch_jwks(force: true), kid)
     raise Error.new('Unknown signing key') unless jwk
     key_from_jwk(jwk, alg) || raise(Error.new('Signing key does not match token algorithm'))
+  end
+
+  # The post-quantum key for `kid`, from the post-quantum JWKS only. A set that cannot be read refuses the
+  # token (fail closed); a classical key is never used for a post-quantum alg.
+  def pq_signing_key(kid, alg)
+    jwk = find_jwk(readable_pq_jwks, kid)
+    jwk ||= find_jwk(readable_pq_jwks(force: true), kid)
+    raise Error.new('Unknown signing key') unless jwk
+    pq_key_from_jwk(jwk, alg) || raise(Error.new('Signing key does not match token algorithm'))
+  end
+
+  def readable_pq_jwks(force: false)
+    fetch_pq_jwks(force: force)
+  rescue Error
+    raise Error.new('Post-quantum key set unavailable', code: 'keyset_unavailable')
+  end
+
+  # An AKP JWK (RFC 9964) as OpenSSL keys: `pub` is the raw ML-DSA-44 key, or for the composite the ML-DSA-44
+  # key then the Ed25519 key. Nil when the key does not fit the token's alg.
+  def pq_key_from_jwk(jwk, alg)
+    return nil unless jwk['kty'] == 'AKP' && jwk['alg'] == alg
+    raw = decode_b64url(jwk['pub'].to_s)
+    case alg
+    when MLDSA44
+      return nil unless raw.bytesize == MLDSA44_PUBLIC_BYTES
+      OpenSSL::PKey.read(MLDSA44_SPKI_PREFIX + raw)
+    when COMPOSITE
+      return nil unless raw.bytesize == MLDSA44_PUBLIC_BYTES + ED25519_PUBLIC_BYTES
+      CompositeKey.new(OpenSSL::PKey.read(MLDSA44_SPKI_PREFIX + raw.byteslice(0, MLDSA44_PUBLIC_BYTES)),
+                       OpenSSL::PKey.read(ED25519_SPKI_PREFIX + raw.byteslice(MLDSA44_PUBLIC_BYTES, ED25519_PUBLIC_BYTES)))
+    end
+  rescue OpenSSL::OpenSSLError, ArgumentError, Error
+    nil
   end
 
   def find_jwk(doc, kid)
@@ -393,20 +508,47 @@ class AuthFI
       return @jwks if fresh && !force
       return @jwks if @jwks && force && age < JWKS_MIN_REFETCH_SECONDS
 
-      doc = fetch_json(jwks_uri(now))
-      unless doc.is_a?(Hash) && doc['keys'].is_a?(Array)
-        raise Error.new('JWKS fetch failed: unexpected document')
-      end
-      @jwks = doc
+      @jwks = fetch_key_set(jwks_uri(now))
       @jwks_fetched_at = now
       @jwks
     end
   end
 
-  # The jwks_uri from <issuer>/.well-known/openid-configuration, falling back to
-  # oauth-authorization-server. The document's issuer must equal ours.
+  # The post-quantum JWKS, cached and refetched on the same rules as the classical one but kept apart.
+  def fetch_pq_jwks(force: false)
+    @mutex.synchronize do
+      now = Time.now.to_i
+      age = now - @pq_jwks_fetched_at
+      fresh = @pq_jwks && age < @jwks_ttl
+      return @pq_jwks if fresh && !force
+      return @pq_jwks if @pq_jwks && force && age < JWKS_MIN_REFETCH_SECONDS
+
+      uri = pq_jwks_uri(now) or raise Error.new('Discovery document has no valid authfi_pq_jwks_uri')
+      @pq_jwks = fetch_key_set(uri)
+      @pq_jwks_fetched_at = now
+      @pq_jwks
+    end
+  end
+
   def jwks_uri(now)
-    return @jwks_uri if @jwks_uri && (now - @jwks_uri_fetched_at) < @jwks_ttl
+    endpoints(now)[0]
+  end
+
+  def pq_jwks_uri(now)
+    endpoints(now)[1]
+  end
+
+  def fetch_key_set(uri)
+    doc = fetch_json(uri)
+    raise Error.new('JWKS fetch failed: unexpected document') unless doc.is_a?(Hash) && doc['keys'].is_a?(Array)
+    doc
+  end
+
+  # The jwks_uri and the post-quantum key set's URI, from <issuer>/.well-known/openid-configuration, falling
+  # back to oauth-authorization-server. The document's issuer must equal ours. The post-quantum URI is the
+  # document's `authfi_pq_jwks_uri`, else <issuer>/.well-known/jwks-pq.json.
+  def endpoints(now)
+    return [@jwks_uri, @pq_jwks_uri] if @jwks_uri && (now - @jwks_uri_fetched_at) < @jwks_ttl
 
     doc = nil
     %w[openid-configuration oauth-authorization-server].each do |name|
@@ -422,7 +564,19 @@ class AuthFI
     end
     raise Error.new('Discovery failed') unless doc.is_a?(Hash)
     raise Error.new('Discovery issuer mismatch') unless doc['issuer'] == @issuer
-    uri = doc['jwks_uri']
+    uri = checked_jwks_uri(doc['jwks_uri'])
+    # A bad post-quantum URI must not stop classical verification: it is refused only when a post-quantum token needs it.
+    @pq_jwks_uri = begin
+      checked_jwks_uri(doc.fetch('authfi_pq_jwks_uri') { "#{@issuer}#{PQ_JWKS_PATH}" })
+    rescue Error
+      nil
+    end
+    @jwks_uri = uri
+    @jwks_uri_fetched_at = now
+    [@jwks_uri, @pq_jwks_uri]
+  end
+
+  def checked_jwks_uri(uri)
     begin
       parsed = URI.parse(uri.to_s)
     rescue URI::InvalidURIError
@@ -434,8 +588,6 @@ class AuthFI
     unless parsed.is_a?(URI::HTTP) && parsed.host && (parsed.scheme == 'https' || local_http)
       raise Error.new('Discovery document has no valid jwks_uri')
     end
-    @jwks_uri = uri
-    @jwks_uri_fetched_at = now
     uri
   end
 
