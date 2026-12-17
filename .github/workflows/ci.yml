@@ -22,6 +22,7 @@ jobs:
       - run: ruby test_authfi.rb
       # Here OpenSSL is older than 3.5: the post-quantum vectors skip and the refusal tests run.
       - run: ruby test_pq.rb
+      - run: ruby test_pq87.rb
       - name: The gem builds, installs and loads
         run: |
           gem build authfi.gemspec
@@ -43,3 +44,4 @@ jobs:
       - run: gem install --no-document minitest -v '~> 5.0'
       - run: ruby test_authfi.rb
       - run: ruby test_pq.rb
+      - run: ruby test_pq87.rb

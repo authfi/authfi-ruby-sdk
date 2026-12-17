@@ -14,6 +14,10 @@ version may break, but only with an entry here.
   halves verify; a key set that cannot be read refuses the token (`AuthFI::Error#code` is `keyset_unavailable`).
   Needs Ruby linked to OpenSSL 3.5 or later; naming a post-quantum algorithm without it raises `ArgumentError`.
   RS256, ES256 and EdDSA verify exactly as before.
+- `accept_ml_dsa_87_agent_tokens:` (default `false`) turns on verification of ML-DSA-87 agent access tokens: pure
+  ML-DSA-87 over the JWS signing input with the empty context, the key read by `kid` from the post-quantum key set,
+  its algorithm equal to the token header's. Off, behaviour is unchanged. Needs OpenSSL 3.5 or later (`ArgumentError`
+  otherwise).
 - Verification of ES256 access tokens (ECDSA over P-256, raw 64-byte `r || s` signatures), beside RS256 and EdDSA.
   The published key's type decides the algorithm, and the token header must name the same one.
 
