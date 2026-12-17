@@ -52,6 +52,11 @@ class AuthFI
   MLDSA44 = 'ML-DSA-44'.freeze
   COMPOSITE = 'ML-DSA-44-Ed25519'.freeze
   PQ_ALGS = [MLDSA44, COMPOSITE].freeze
+  # Pure ML-DSA-87 (FIPS 204, RFC 9964) for agent access tokens. It is on no allow-list and its keys are not
+  # parsed unless the verifier is built with `accept_ml_dsa_87_agent_tokens: true`.
+  MLDSA87 = 'ML-DSA-87'.freeze
+  MLDSA87_PUBLIC_BYTES = 2592
+  MLDSA87_SIGNATURE_BYTES = 4627
   KNOWN_ALGS = (ALLOWED_ALGS + PQ_ALGS).freeze
   PQ_JWKS_PATH = '/.well-known/jwks-pq.json'.freeze
   MLDSA44_PUBLIC_BYTES = 1312
@@ -62,6 +67,8 @@ class AuthFI
   COMPOSITE_LABEL = 'COMPSIG-MLDSA44-Ed25519-SHA512'.b.freeze
   # DER prefix of an ML-DSA-44 SubjectPublicKeyInfo (OID 2.16.840.1.101.3.4.3.17); the 1312 key bytes follow.
   MLDSA44_SPKI_PREFIX = ['30820532300b06096086480165030403110382052100'].pack('H*').freeze
+  # DER prefix of an ML-DSA-87 SubjectPublicKeyInfo (OID 2.16.840.1.101.3.4.3.19); the 2592 key bytes follow.
+  MLDSA87_SPKI_PREFIX = ['30820a32300b06096086480165030403130382' + '0a2100'].pack('H*').freeze
 
   # An ES256 signature is the raw r || s, 32 bytes each (RFC 7518 3.4).
   ES256_SIGNATURE_BYTES = 64
@@ -96,10 +103,14 @@ class AuthFI
   #           algorithm is named only the ones named pass, so name RS256 too while classical tokens arrive.
   #           A post-quantum name needs OpenSSL 3.5 or later (ArgumentError otherwise).
   # leeway:   clock-skew tolerance (seconds) for exp/nbf/iat.
+  # accept_ml_dsa_87_agent_tokens: default false. True adds ML-DSA-87 (pure, empty context) to the algorithms
+  #           accepted, with its keys read by `kid` from the post-quantum key set. Needs OpenSSL 3.5 or later
+  #           (ArgumentError otherwise). Off, ML-DSA-87 is an unsupported algorithm exactly as before.
   # fetch_timeout: total seconds one discovery or JWKS fetch may take, headers and body included.
   def initialize(tenant:, api_key: nil, api_url: 'https://api.authfi.io',
                  application_id: nil, jwks_ttl: 300, issuer: nil, audience: nil,
-                 leeway: 60, fetch_timeout: 30, algorithms: nil)
+                 leeway: 60, fetch_timeout: 30, algorithms: nil,
+                 accept_ml_dsa_87_agent_tokens: false)
     @tenant = tenant
     key = api_key
     # Held in a lambda: YAML.dump and as_json then cannot read it from an instance variable.
@@ -111,7 +122,9 @@ class AuthFI
     @fetch_timeout = fetch_timeout
     @issuer = validate_issuer(issuer || "https://#{tenant}.authfi.io")
     @audiences = validate_audiences(audience)
+    @accept_mldsa87 = validate_accept_mldsa87(accept_ml_dsa_87_agent_tokens)
     @algorithms = validate_algorithms(algorithms)
+    @algorithms = (@algorithms + [MLDSA87]).freeze if @accept_mldsa87
     @registered_permissions = {}
 
     @jwks = nil
@@ -164,7 +177,7 @@ class AuthFI
     signature = decode_b64url(parts[2])
 
     alg = header['alg']
-    raise Error.new('Unsupported token algorithm') unless KNOWN_ALGS.include?(alg)
+    raise Error.new('Unsupported token algorithm') unless KNOWN_ALGS.include?(alg) || (@accept_mldsa87 && alg == MLDSA87)
     unless @algorithms.include?(alg)
       raise Error.new('Token algorithm not allowed', code: 'alg_not_allowed')
     end
@@ -275,9 +288,25 @@ class AuthFI
     names.freeze
   end
 
+  def validate_accept_mldsa87(value)
+    raise ArgumentError, 'accept_ml_dsa_87_agent_tokens is true or false' unless value == true || value == false
+    if value && !mldsa87_supported?
+      raise ArgumentError, 'accept_ml_dsa_87_agent_tokens needs Ruby linked to OpenSSL 3.5 or later'
+    end
+    value
+  end
+
   # Whether this process's OpenSSL can verify ML-DSA-44, found by trying it.
   def pq_supported?
     OpenSSL::PKey.generate_key('ML-DSA-44')
+    true
+  rescue OpenSSL::OpenSSLError, ArgumentError, NotImplementedError
+    false
+  end
+
+  # Whether this process's OpenSSL can verify ML-DSA-87, found by trying it.
+  def mldsa87_supported?
+    OpenSSL::PKey.generate_key('ML-DSA-87')
     true
   rescue OpenSSL::OpenSSLError, ArgumentError, NotImplementedError
     false
@@ -336,6 +365,7 @@ class AuthFI
       key.verify(OpenSSL::Digest.new('SHA256'), es256_der(signature), signing_input)
     when 'EdDSA' then key.verify(nil, signature, signing_input)
     when MLDSA44 then mldsa44_valid?(key, signature, signing_input)
+    when MLDSA87 then @accept_mldsa87 == true && mldsa87_valid?(key, signature, signing_input)
     when COMPOSITE then composite_valid?(key, signature, signing_input)
     else false
     end
@@ -347,6 +377,14 @@ class AuthFI
   def mldsa44_valid?(key, signature, message, context = ''.b)
     return false unless signature.bytesize == MLDSA44_SIGNATURE_BYTES && context.bytesize <= 255
     key.verify(nil, signature, message, { 'hexcontext-string' => context.unpack1('H*') })
+  rescue OpenSSL::PKey::PKeyError
+    false
+  end
+
+  # One ML-DSA-87 check: pure ML-DSA over the JWS signing input with the empty context (RFC 9964).
+  def mldsa87_valid?(key, signature, message)
+    return false unless signature.bytesize == MLDSA87_SIGNATURE_BYTES
+    key.verify(nil, signature, message, { 'hexcontext-string' => '' })
   rescue OpenSSL::PKey::PKeyError
     false
   end
@@ -409,7 +447,7 @@ class AuthFI
 
   # The key published for `kid`, as an OpenSSL public key, for the token's alg.
   def signing_key(kid, alg)
-    return pq_signing_key(kid, alg) if PQ_ALGS.include?(alg)
+    return pq_signing_key(kid, alg) if PQ_ALGS.include?(alg) || alg == MLDSA87
     jwk = find_jwk(fetch_jwks, kid)
     jwk ||= find_jwk(fetch_jwks(force: true), kid)
     raise Error.new('Unknown signing key') unless jwk
@@ -437,6 +475,9 @@ class AuthFI
     return nil unless jwk['kty'] == 'AKP' && jwk['alg'] == alg
     raw = decode_b64url(jwk['pub'].to_s)
     case alg
+    when MLDSA87
+      return nil unless @accept_mldsa87 && raw.bytesize == MLDSA87_PUBLIC_BYTES
+      OpenSSL::PKey.read(MLDSA87_SPKI_PREFIX + raw)
     when MLDSA44
       return nil unless raw.bytesize == MLDSA44_PUBLIC_BYTES
       OpenSSL::PKey.read(MLDSA44_SPKI_PREFIX + raw)

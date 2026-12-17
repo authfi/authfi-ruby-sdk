@@ -85,6 +85,12 @@ composite token passes only when both its ML-DSA-44 and Ed25519 halves verify, a
 is refused (`AuthFI::Error#code` is `keyset_unavailable`; `alg_not_allowed` for an algorithm you did not name). They
 need Ruby linked to OpenSSL 3.5 or later (`openssl version`); on an older OpenSSL naming one raises `ArgumentError`.
 
+ML-DSA-87 agent tokens are verified only when you ask: `AuthFI.new(..., accept_ml_dsa_87_agent_tokens: true)`
+(default `false`; off, an ML-DSA-87 token is refused as an unsupported algorithm and its keys are never read). On, the
+token's `alg` must be `ML-DSA-87` and equal the published key's algorithm; the key is read by `kid` from the
+post-quantum key set (an AKP key of 2,592 bytes), and the signature (4,627 bytes) is pure ML-DSA-87 over the JWS
+signing input with the empty context. It needs OpenSSL 3.5 or later; on an older one the option raises `ArgumentError`.
+
 A custom domain is set with `issuer:`. Without it the issuer is `https://<tenant>.authfi.io`.
 The keys are cached for `jwks_ttl` seconds (default 300). A token naming an unknown key
 refetches them at most once every 30 seconds.
