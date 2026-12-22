@@ -2,8 +2,11 @@
 
 Official Ruby SDK for [AuthFI](https://authfi.io) — the identity control plane.
 
-It verifies the access tokens AuthFI issues, for people and for AI agents, and checks
+It verifies the Bearer access tokens AuthFI issues, and checks
 roles and permissions on the claims.
+
+**An API built on this SDK refuses AI agent tokens** (`token_dpop_proof_required`): an agent token is bound to a key,
+so it is not a Bearer token.
 
 ## Install
 
@@ -70,6 +73,8 @@ claims = AUTH.verify_token(token)
   refused as an audience.
 - `exp` is present and in the future, with `leeway:` seconds of clock skew (default 60).
 - `sub` is present.
+- The token is not bound to a key. One that carries `cnf` or `authfi_mandate` is not a Bearer token and is refused
+  (`AuthFI::Error#code` `token_dpop_proof_required`).
 
 Algorithms this SDK verifies: RS256, ES256, EdDSA, ML-DSA-44 and the composite ML-DSA-44-Ed25519. `algorithms:` names
 the ones your API's tokens use (default RS256, ES256 and EdDSA); the token never chooses:
@@ -85,7 +90,8 @@ composite token passes only when both its ML-DSA-44 and Ed25519 halves verify, a
 is refused (`AuthFI::Error#code` is `keyset_unavailable`; `alg_not_allowed` for an algorithm you did not name). They
 need Ruby linked to OpenSSL 3.5 or later (`openssl version`); on an older OpenSSL naming one raises `ArgumentError`.
 
-ML-DSA-87 agent tokens are verified only when you ask: `AuthFI.new(..., accept_ml_dsa_87_agent_tokens: true)`
+A key-bound agent token is refused (`token_dpop_proof_required`) whether this option is on or off.
+ML-DSA-87 is verified only when you ask: `AuthFI.new(..., accept_ml_dsa_87_agent_tokens: true)`
 (default `false`; off, an ML-DSA-87 token is refused as an unsupported algorithm and its keys are never read). On, the
 token's `alg` must be `ML-DSA-87` and equal the published key's algorithm; the key is read by `kid` from the
 post-quantum key set (an AKP key of 2,592 bytes), and the signature (4,627 bytes) is pure ML-DSA-87 over the JWS

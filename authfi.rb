@@ -33,7 +33,7 @@ class AuthFI
   class Error < StandardError
     attr_reader :status, :code
     # code: a stable name for the refusals a caller may act on (`alg_not_allowed`,
-    # `keyset_unavailable`, `pq_unsupported`); nil for the rest.
+    # `keyset_unavailable`, `pq_unsupported`, `token_dpop_proof_required`); nil for the rest.
     def initialize(message, status: 401, code: nil)
       super(message)
       @status = status
@@ -443,6 +443,11 @@ class AuthFI
 
     sub = claims['sub']
     raise Error.new('Invalid token subject') unless sub.is_a?(String) && !sub.empty?
+
+    # A key-bound token is not a Bearer token.
+    return if claims['cnf'].nil? && claims['authfi_mandate'].nil?
+
+    raise Error.new('A sender-constrained token was presented as a Bearer token.', code: 'token_dpop_proof_required')
   end
 
   # The key published for `kid`, as an OpenSSL public key, for the token's alg.

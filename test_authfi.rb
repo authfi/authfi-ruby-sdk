@@ -387,6 +387,25 @@ class TestAlgorithms < Minitest::Test
     assert_equal %w[admin editor], claims['roles']
   end
 
+  def test_refuses_a_key_bound_token_as_a_bearer_token
+    bound = [
+      { 'cnf' => { 'jkt' => 'thumbprint' } },
+      { 'cnf' => { 'x5t#S256' => 'thumbprint' } },
+      { 'cnf' => {} },
+      { 'cnf' => 'anything' },
+      { 'authfi_mandate' => { 'id' => 'mdt_1' } }
+    ]
+    %i[rs256 es256 eddsa].each do |sign|
+      bound.each do |extra|
+        error = assert_raises(AuthFI::Error) { verify_with(platform, Keys.public_send(sign, Keys.claims(extra))) }
+        assert_equal 'token_dpop_proof_required', error.code
+        assert_equal 401, error.status
+        assert_equal 'A sender-constrained token was presented as a Bearer token.', error.message
+      end
+      assert_equal 'usr_123', verify_with(platform, Keys.public_send(sign, Keys.claims('cnf' => nil)))['sub']
+    end
+  end
+
   def test_accepts_eddsa_agent_token
     claims = verify_with(platform, Keys.eddsa(Keys.claims('sub' => 'agt_1', 'aud' => AUDIENCE)))
     assert_equal 'agt_1', claims['sub']
