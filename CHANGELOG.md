@@ -7,8 +7,8 @@ version may break, but only with an entry here.
 
 ### Changed
 
-- A key-bound token (one carrying `cnf` or `authfi_mandate`) is refused when presented as a Bearer token, with
-  `AuthFI::Error#code` `token_dpop_proof_required`.
+- **APIs using this version refuse AI agent tokens** (`AuthFI::Error#code` `token_dpop_proof_required`). Agent tokens
+  are bound to a key. Any token carrying `cnf` or `authfi_mandate` is refused when presented as a Bearer token.
 
 ### Added
 
@@ -21,7 +21,8 @@ version may break, but only with an entry here.
   RS256, ES256 and EdDSA verify exactly as before.
 - `accept_ml_dsa_87_agent_tokens:` (default `false`) turns on verification of ML-DSA-87 agent access tokens: pure
   ML-DSA-87 over the JWS signing input with the empty context, the key read by `kid` from the post-quantum key set,
-  its algorithm equal to the token header's. Off, behaviour is unchanged. Needs OpenSSL 3.5 or later (`ArgumentError`
+  its algorithm equal to the token header's. Off, the algorithm is refused as before. A key-bound agent token is
+  refused with this option on or off (see Changed). Needs OpenSSL 3.5 or later (`ArgumentError`
   otherwise).
 - Verification of ES256 access tokens (ECDSA over P-256, raw 64-byte `r || s` signatures), beside RS256 and EdDSA.
   The published key's type decides the algorithm, and the token header must name the same one.
