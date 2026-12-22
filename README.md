@@ -2,7 +2,7 @@
 
 Official Ruby SDK for [AuthFI](https://authfi.io) — the identity control plane.
 
-It verifies the access tokens AuthFI issues, for people and for AI agents, and checks
+It verifies the Bearer access tokens AuthFI issues, for people and for AI agents, and checks
 roles and permissions on the claims.
 
 ## Install
@@ -70,6 +70,8 @@ claims = AUTH.verify_token(token)
   refused as an audience.
 - `exp` is present and in the future, with `leeway:` seconds of clock skew (default 60).
 - `sub` is present.
+- The token is not bound to a key. One that carries `cnf` or `authfi_mandate` is not a Bearer token and is refused
+  (`AuthFI::Error#code` `token_dpop_proof_required`).
 
 Algorithms this SDK verifies: RS256, ES256, EdDSA, ML-DSA-44 and the composite ML-DSA-44-Ed25519. `algorithms:` names
 the ones your API's tokens use (default RS256, ES256 and EdDSA); the token never chooses:

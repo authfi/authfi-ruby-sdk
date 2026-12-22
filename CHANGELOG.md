@@ -5,6 +5,11 @@ version may break, but only with an entry here.
 
 ## Unreleased
 
+### Changed
+
+- A key-bound token (one carrying `cnf` or `authfi_mandate`) is refused when presented as a Bearer token, with
+  `AuthFI::Error#code` `token_dpop_proof_required`.
+
 ### Added
 
 - Verification of ML-DSA-44 (FIPS 204) and composite ML-DSA-44-Ed25519 access tokens, with `algorithms:` naming your
