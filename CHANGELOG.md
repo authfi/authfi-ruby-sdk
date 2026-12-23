@@ -29,7 +29,7 @@ version may break, but only with an entry here.
 
 ## 0.2.0
 
-The first version published to RubyGems. Earlier versions were installed from git.
+Install it from git, as the [README](README.md#install) shows.
 
 ### Added
 
